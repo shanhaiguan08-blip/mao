@@ -103,6 +103,20 @@ class Settings(BaseSettings):
     announcement_content: str = ""
     announcement_read_seconds: int = 5  # 阅读多少秒才能关闭
     
+    # OAuth 操作指引弹窗
+    oauth_guide_enabled: bool = True   # 是否显示操作指引弹窗
+    oauth_guide_seconds: int = 8       # 倒计时秒数（0=无倒计时立即可关闭）
+
+    # 帮助文档链接
+    help_link_enabled: bool = False    # 是否显示帮助链接
+    help_link_url: str = ""            # 帮助文档链接地址（外链）
+    help_link_text: str = "使用教程"   # 帮助链接显示文字
+    
+    # 内置教程页面
+    tutorial_enabled: bool = False     # 是否启用内置教程页面
+    tutorial_content: str = ""         # 教程内容（支持Markdown），空则使用内置默认
+    tutorial_force_first_visit: bool = False  # 首次访问强制查看教程
+    
     # Google OAuth (Gemini CLI 官方配置)
     google_client_id: str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com"
     google_client_secret: str = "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"
@@ -128,6 +142,20 @@ You are Antigravity, a powerful agentic AI coding assistant designed by the Goog
     antigravity_quota_enabled: bool = True         # 是否启用 Antigravity 配额限制
     antigravity_quota_default: int = 100           # 默认 Antigravity 每日配额
     antigravity_quota_contributor: int = 500       # 贡献凭证奖励配额
+    # Antigravity 速率限制 (RPM)
+    antigravity_base_rpm: int = 5                  # 未上传凭证的用户 RPM
+    antigravity_contributor_rpm: int = 10          # 上传凭证的用户 RPM
+    
+    # Anthropic API 反代配置
+    anthropic_enabled: bool = False                # 是否启用 Anthropic API 反代
+    anthropic_quota_enabled: bool = False          # 是否启用配额限制
+    anthropic_quota_default: int = 100             # 默认每日配额
+    anthropic_quota_contributor: int = 500         # 贡献凭证奖励配额
+    anthropic_base_rpm: int = 10                   # 默认 RPM
+    anthropic_contributor_rpm: int = 20            # 贡献者 RPM
+    
+    # 统计时区设置 (server=服务器时区, utc=UTC, utc8=北京时间)
+    stats_timezone: str = "server"
     
     # Discord OAuth (可选，用于 Discord 登录/注册)
     discord_client_id: str = ""
@@ -177,6 +205,23 @@ PERSISTENT_CONFIG_KEYS = [
     "antigravity_quota_enabled",
     "antigravity_quota_default",
     "antigravity_quota_contributor",
+    "antigravity_base_rpm",
+    "antigravity_contributor_rpm",
+    "oauth_guide_enabled",
+    "oauth_guide_seconds",
+    "help_link_enabled",
+    "help_link_url",
+    "help_link_text",
+    "tutorial_enabled",
+    "tutorial_content",
+    "tutorial_force_first_visit",
+    "anthropic_enabled",
+    "anthropic_quota_enabled",
+    "anthropic_quota_default",
+    "anthropic_quota_contributor",
+    "anthropic_base_rpm",
+    "anthropic_contributor_rpm",
+    "stats_timezone",
 ]
 
 

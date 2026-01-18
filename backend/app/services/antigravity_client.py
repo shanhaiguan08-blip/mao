@@ -57,6 +57,35 @@ class AntigravityClient:
             "parts": [{"text": self.OFFICIAL_SYSTEM_PROMPT}] + existing_parts
         }
         
+        # ========== 1.5 图片模型处理 (gemini_fix.py 逻辑) ==========
+        if "image" in model.lower():
+            # 图片生成模型特殊处理
+            if "2k" in model.lower():
+                final_model = "gemini-3-pro-image-2k"
+                image_config = {"outputWidth": 2048, "outputHeight": 2048}
+            elif "4k" in model.lower():
+                final_model = "gemini-3-pro-image-4k"
+                image_config = {"outputWidth": 4096, "outputHeight": 4096}
+            else:
+                final_model = "gemini-3-pro-image"
+                image_config = {}  # 默认分辨率
+                
+            generation_config = {
+                "candidateCount": 1,
+                "imageConfig": image_config
+            }
+            
+            # 清理不必要的字段
+            result.pop("systemInstruction", None)
+            
+            return {
+                "model": final_model,
+                "request": {
+                    "contents": contents,
+                    "generationConfig": generation_config
+                }
+            }
+        
         # ========== 2. 思考模型处理 (gemini_fix.py 第206-254行) ==========
         is_thinking = "think" in model.lower() or "pro" in model.lower() or "claude" in model.lower()
         
@@ -129,6 +158,14 @@ class AntigravityClient:
         result["safetySettings"] = self.DEFAULT_SAFETY_SETTINGS
         generation_config["maxOutputTokens"] = 64000
         generation_config["topK"] = 64
+        
+        # ========== 5.5 搜索/联网功能 ==========
+        # 当模型名包含 -search 时，添加 googleSearch 工具
+        if "-search" in original_model.lower():
+            result["tools"] = [{"googleSearch": {}}]
+            print(f"[AntigravityClient] 已启用搜索功能 (googleSearch)", flush=True)
+            # 从模型名中移除 -search 后缀
+            model = model.replace("-search", "")
         
         # ========== 6. Contents 清理 (gemini_fix.py 第292-342行) ==========
         cleaned_contents = []
@@ -324,6 +361,9 @@ class AntigravityClient:
                     models = []
                     if 'models' in data and isinstance(data['models'], dict):
                         for model_id in data['models'].keys():
+                            # 过滤掉 2.5 模型
+                            if "2.5" in model_id or "gemini-2" in model_id.lower():
+                                continue
                             models.append({
                                 "id": model_id,
                                 "object": "model",
@@ -339,17 +379,30 @@ class AntigravityClient:
     
     async def fetch_quota_info(self) -> Dict[str, Any]:
         """获取配额信息"""
+        from datetime import datetime, timezone
+        
         url = f"{self.api_base}/v1internal:fetchAvailableModels"
         
         headers = self._build_headers()
         
+        # 构建请求体，包含 project_id（如果有）
+        payload = {}
+        if self.project_id:
+            payload["project"] = self.project_id
+        
+        print(f"[AntigravityClient] fetch_quota_info: project={self.project_id}, url={url}", flush=True)
+        
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(url, headers=headers, json={})
+                response = await client.post(url, headers=headers, json=payload)
+                
+                print(f"[AntigravityClient] fetch_quota_info 响应状态: {response.status_code}", flush=True)
                 
                 if response.status_code == 200:
                     data = response.json()
+                    print(f"[AntigravityClient] fetch_quota_info 响应内容: {json.dumps(data, ensure_ascii=False)[:800]}", flush=True)
                     quota_info = {}
+                    min_reset_days = None  # 用于判断账号类型
                     
                     if 'models' in data and isinstance(data['models'], dict):
                         for model_id, model_data in data['models'].items():
@@ -358,20 +411,51 @@ class AntigravityClient:
                                 remaining = quota.get('remainingFraction', 0)
                                 reset_time = quota.get('resetTime', '')
                                 
+                                # 计算距离重置的天数
+                                reset_days = None
+                                if reset_time:
+                                    try:
+                                        # 解析 ISO 格式时间: 2025-01-25T00:00:00.000Z
+                                        reset_dt = datetime.fromisoformat(reset_time.replace('Z', '+00:00'))
+                                        now = datetime.now(timezone.utc)
+                                        delta = reset_dt - now
+                                        reset_days = max(0, delta.days)
+                                        
+                                        # 记录最小重置天数
+                                        if min_reset_days is None or reset_days < min_reset_days:
+                                            min_reset_days = reset_days
+                                    except Exception as e:
+                                        print(f"[AntigravityClient] 解析 resetTime 失败: {reset_time}, {e}", flush=True)
+                                
                                 quota_info[model_id] = {
                                     "remaining": remaining,
-                                    "resetTime": reset_time
+                                    "resetTime": reset_time,
+                                    "resetDays": reset_days
                                 }
                     
-                    return {"success": True, "models": quota_info}
+                    # 判断账号类型: PRO 号重置周期 <= 1 天，普通号 7 天
+                    is_pro = min_reset_days is not None and min_reset_days <= 1
+                    account_tier = "pro" if is_pro else "normal"
+                    
+                    print(f"[AntigravityClient] fetch_quota_info 解析到 {len(quota_info)} 个模型配额, min_reset_days={min_reset_days}, tier={account_tier}", flush=True)
+                    return {
+                        "success": True, 
+                        "models": quota_info,
+                        "minResetDays": min_reset_days,
+                        "accountTier": account_tier,
+                        "isPro": is_pro
+                    }
                 else:
-                    return {"success": False, "error": f"API返回错误: {response.status_code}"}
+                    error_text = response.text[:500]
+                    print(f"[AntigravityClient] fetch_quota_info 失败: {response.status_code} - {error_text}", flush=True)
+                    return {"success": False, "error": f"API返回错误: {response.status_code} - {error_text}"}
         except Exception as e:
+            print(f"[AntigravityClient] fetch_quota_info 异常: {e}", flush=True)
             return {"success": False, "error": str(e)}
     
     def is_fake_streaming(self, model: str) -> bool:
-        """Antigravity 不支持假流式，总是返回 False"""
-        return False
+        """检测是否使用假流式模式（模型名以 假非流/ 开头）"""
+        return model.startswith("假非流/")
     
     async def chat_completions(
         self,
@@ -384,6 +468,9 @@ class AntigravityClient:
         gemini_model = self._map_model_name(model)
         print(f"[AntigravityClient] 模型名映射: {model} -> {gemini_model}", flush=True)
         
+        # 提取 server_base_url
+        server_base_url = kwargs.pop("server_base_url", None)
+
         openai_request = {
             "model": gemini_model,
             "messages": messages,
@@ -403,7 +490,7 @@ class AntigravityClient:
         
         # 4. 调用 generate_content (会在内部调用 _normalize_antigravity_request)
         result = await self.generate_content(gemini_model, contents, generation_config, system_instruction)
-        return self._convert_to_openai_response(result, model)
+        return self._convert_to_openai_response(result, model, server_base_url)
     
     async def chat_completions_stream(
         self,
@@ -415,6 +502,9 @@ class AntigravityClient:
         # 1. 构建完整的 OpenAI 请求对象
         gemini_model = self._map_model_name(model)
         
+        # 提取 server_base_url
+        server_base_url = kwargs.pop("server_base_url", None)
+
         openai_request = {
             "model": gemini_model,
             "messages": messages,
@@ -431,7 +521,7 @@ class AntigravityClient:
         system_instruction = gemini_dict.get("systemInstruction")
         
         async for chunk in self.generate_content_stream(gemini_model, contents, generation_config, system_instruction):
-            yield self._convert_to_openai_stream(chunk, model)
+            yield self._convert_to_openai_stream(chunk, model, server_base_url)
     
     async def chat_completions_fake_stream(
         self,
@@ -683,14 +773,14 @@ class AntigravityClient:
         # 移除 gcli- 前缀 (如果有)
         if model.startswith("gcli-"):
             model = model[5:]
-        # 移除 假流式/ 和 流式抗截断/ 前缀
-        for prefix in ["假流式/", "流式抗截断/"]:
+        # 移除 假非流/ 和 流式抗截断/ 前缀
+        for prefix in ["假非流/", "流式抗截断/"]:
             if model.startswith(prefix):
                 model = model[len(prefix):]
         
         return model
     
-    def _convert_to_openai_response(self, gemini_response: dict, model: str) -> dict:
+    def _convert_to_openai_response(self, gemini_response: dict, model: str, server_base_url: str = None) -> dict:
         """将Gemini响应转换为OpenAI格式"""
         content = ""
         reasoning_content = ""
@@ -700,12 +790,38 @@ class AntigravityClient:
         if "candidates" in response_data and response_data["candidates"]:
             candidate = response_data["candidates"][0]
             if "content" in candidate and "parts" in candidate["content"]:
-                for part in candidate["content"]["parts"]:
-                    text = part.get("text", "")
-                    if part.get("thought", False):
-                        reasoning_content += text
-                    else:
-                        content += text
+                parts = candidate["content"]["parts"]
+                print(f"[AntigravityClient] 响应 parts 数量: {len(parts)}, 类型: {[list(p.keys()) for p in parts]}", flush=True)
+                for part in parts:
+                    # 处理文本
+                    if "text" in part:
+                        text = part.get("text", "")
+                        if part.get("thought", False):
+                            reasoning_content += text
+                        else:
+                            content += text
+                    # 处理图片 (inlineData)
+                    elif "inlineData" in part:
+                        inline_data = part["inlineData"]
+                        mime_type = inline_data.get("mimeType", "image/png")
+                        data = inline_data.get("data", "")
+                        if data:
+                            # 保存图片到本地并获取 URL
+                            from app.services.image_storage import ImageStorage
+                            relative_url = ImageStorage.save_base64_image(data, mime_type)
+                            
+                            if relative_url:
+                                # 如果有 server_base_url，拼接成完整 URL
+                                if server_base_url:
+                                    final_url = f"{server_base_url}{relative_url}"
+                                else:
+                                    final_url = relative_url
+                                    
+                                content += f"![Generated Image]({final_url})"
+                            else:
+                                # 回退到 data URL
+                                data_url = f"data:{mime_type};base64,{data}"
+                                content += f"![Generated Image]({data_url})"
         
         message = {
             "role": "assistant",
@@ -731,7 +847,7 @@ class AntigravityClient:
             }
         }
     
-    def _convert_to_openai_stream(self, chunk_data: str, model: str) -> str:
+    def _convert_to_openai_stream(self, chunk_data: str, model: str, server_base_url: str = None) -> str:
         """将Gemini流式响应转换为OpenAI SSE格式"""
         try:
             data = json.loads(chunk_data)
@@ -744,11 +860,34 @@ class AntigravityClient:
                 candidate = response_data["candidates"][0]
                 if "content" in candidate and "parts" in candidate["content"]:
                     for part in candidate["content"]["parts"]:
-                        text = part.get("text", "")
-                        if part.get("thought", False):
-                            reasoning_content += text
-                        else:
-                            content += text
+                        # 处理文本
+                        if "text" in part:
+                            text = part.get("text", "")
+                            if part.get("thought", False):
+                                reasoning_content += text
+                            else:
+                                content += text
+                        # 处理图片 (inlineData)
+                        elif "inlineData" in part:
+                            inline_data = part["inlineData"]
+                            mime_type = inline_data.get("mimeType", "image/png")
+                            data = inline_data.get("data", "")
+                            if data:
+                                # 保存图片到本地并获取 URL
+                                from app.services.image_storage import ImageStorage
+                                relative_url = ImageStorage.save_base64_image(data, mime_type)
+                                
+                                if relative_url:
+                                    # 如果有 server_base_url，拼接成完整 URL
+                                    if server_base_url:
+                                        final_url = f"{server_base_url}{relative_url}"
+                                    else:
+                                        final_url = relative_url
+                                        
+                                    content += f"![Generated Image]({final_url})"
+                                else:
+                                    data_url = f"data:{mime_type};base64,{data}"
+                                    content += f"![Generated Image]({data_url})"
             
             delta = {}
             if content:

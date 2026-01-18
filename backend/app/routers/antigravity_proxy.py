@@ -174,6 +174,8 @@ async def get_user_from_api_key(request: Request, db: AsyncSession = Depends(get
 
 @router.options("/v1/chat/completions")
 @router.options("/v1/models")
+@router.options("/chat/completions")
+@router.options("/models")
 async def options_handler():
     """处理 CORS 预检请求"""
     return JSONResponse(content={}, headers={
@@ -184,6 +186,7 @@ async def options_handler():
 
 
 @router.get("/v1/models")
+@router.get("/models")
 async def list_models(request: Request, user: User = Depends(get_user_from_api_key), db: AsyncSession = Depends(get_db)):
     """列出可用模型 (OpenAI兼容) - Antigravity"""
     from app.models.user import Credential
@@ -206,25 +209,97 @@ async def list_models(request: Request, user: User = Depends(get_user_from_api_k
             try:
                 dynamic_models = await client.fetch_available_models()
                 if dynamic_models:
-                    # 添加假流式和抗截断变体
+                    print(f"[Antigravity] 🔍 动态模型数量: {len(dynamic_models)}", flush=True)
+                    
+                    # 过滤掉不需要的测试/内部模型
+                    # 只保留标准的 gemini, claude, gpt 模型
+                    def is_valid_model(model_id: str) -> bool:
+                        model_lower = model_id.lower()
+                        # 排除条件：包含这些关键字的跳过
+                        invalid_patterns = [
+                            "chat_", "rev", "tab_", "uic", "test", "exp", "lite_preview",
+                            "gcli-", "search"  # search模型反重力不支持
+                        ]
+                        for pattern in invalid_patterns:
+                            if pattern in model_lower:
+                                return False
+                        # 允许条件：必须是 gemini, claude, gpt 开头的模型
+                        # 反重力支持 gemini-2.5 和 gemini-3 系列
+                        valid_prefixes = [
+                            "gemini-2.5", "gemini-3", "claude", "gpt-oss",
+                            "agy-gemini-2.5", "agy-gemini-3", "agy-claude", "agy-gpt"
+                        ]
+                        for prefix in valid_prefixes:
+                            if model_lower.startswith(prefix):
+                                return True
+                        return False
+                    
+                    # 添加流式抗截断变体（假非流已自动处理，不需要单独列出）
                     models = []
                     for m in dynamic_models:
                         model_id = m.get("id", "")
+                        # 过滤无效模型
+                        if not is_valid_model(model_id):
+                            continue
                         models.append({"id": model_id, "object": "model", "owned_by": "google"})
-                        models.append({"id": f"假流式/{model_id}", "object": "model", "owned_by": "google"})
                         models.append({"id": f"流式抗截断/{model_id}", "object": "model", "owned_by": "google"})
+                        
+                        if "image" in model_id.lower() and "2k" not in model_id.lower() and "4k" not in model_id.lower():
+                            models.append({"id": f"{model_id}-2k", "object": "model", "owned_by": "google"})
+                            models.append({"id": f"{model_id}-4k", "object": "model", "owned_by": "google"})
+                            if not model_id.startswith("agy-"):
+                                models.append({"id": f"agy-{model_id}-2k", "object": "model", "owned_by": "google"})
+                                models.append({"id": f"agy-{model_id}-4k", "object": "model", "owned_by": "google"})
+                    
+                    # 强制添加 Claude 模型的不带 -thinking 后缀版本
+                    claude_base_models = [
+                        "claude-opus-4-5", "agy-claude-opus-4-5",
+                        "claude-sonnet-4-5", "agy-claude-sonnet-4-5",
+                    ]
+                    existing_ids = {m["id"] for m in models}
+                    for base_model in claude_base_models:
+                        if base_model not in existing_ids:
+                            models.append({"id": base_model, "object": "model", "owned_by": "google"})
+                            models.append({"id": f"流式抗截断/{base_model}", "object": "model", "owned_by": "google"})
+                            print(f"[Antigravity] ✅ 强制添加 Claude 基础模型: {base_model}", flush=True)
+                    
+                    image_variants = [
+                        "gemini-3-pro-image", "agy-gemini-3-pro-image",
+                        "gemini-3-pro-image-2k", "agy-gemini-3-pro-image-2k",
+                        "流式抗截断/gemini-3-pro-image-2k", "流式抗截断/agy-gemini-3-pro-image-2k",
+                        "gemini-3-pro-image-4k", "agy-gemini-3-pro-image-4k",
+                        "流式抗截断/gemini-3-pro-image-4k", "流式抗截断/agy-gemini-3-pro-image-4k",
+                    ]
+                    existing_ids = {m["id"] for m in models}
+                    for variant in image_variants:
+                        if variant not in existing_ids:
+                            models.append({"id": variant, "object": "model", "owned_by": "google"})
+                            print(f"[Antigravity] ✅ 强制添加图片模型变体: {variant}", flush=True)
+                    
+                    # 调试：打印所有图片相关模型
+                    image_models = [m["id"] for m in models if "image" in m["id"].lower()]
+                    print(f"[Antigravity] 📷 图片模型列表: {image_models}", flush=True)
+                    
                     return {"object": "list", "data": models}
             except Exception as e:
                 print(f"[Antigravity] 获取动态模型列表失败: {e}", flush=True)
     
-    # 回退到静态模型列表 (包含 Antigravity 支持的所有模型)
+    # 回退到静态模型列表
     base_models = [
-        # Gemini 模型
-        "gemini-2.5-pro",
+        # Gemini 2.5 模型
         "gemini-2.5-flash",
-        "gemini-3-pro-preview",
-        "gemini-3-flash-preview",
-        # Claude 模型 (Antigravity 独有) - 使用用户友好的名称
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash-thinking",
+        # Gemini 3.0 模型
+        "gemini-3-flash",
+        "gemini-3-pro-low",
+        "gemini-3-pro-high",
+        # Gemini 3.0 图片生成模型
+        "gemini-3-pro-image",
+        "gemini-3-pro-image-2k",
+        "gemini-3-pro-image-4k",
+        # Claude 模型 (Antigravity 独有)
         "claude-sonnet-4-5",
         "claude-opus-4-5",
         # GPT-OSS 模型 (Antigravity 独有)
@@ -232,14 +307,13 @@ async def list_models(request: Request, user: User = Depends(get_user_from_api_k
     ]
     
     thinking_suffixes = ["-maxthinking", "-nothinking", "-thinking"]
-    search_suffix = "-search"
+    # search_suffix 已移除 - 反重力API不支持联网搜索
     
     models = []
     for base in base_models:
         # 基础模型
         models.append({"id": f"agy-{base}", "object": "model", "owned_by": "google"})
         models.append({"id": base, "object": "model", "owned_by": "google"})
-        models.append({"id": f"假流式/{base}", "object": "model", "owned_by": "google"})
         models.append({"id": f"流式抗截断/{base}", "object": "model", "owned_by": "google"})
         
         # 思维模式变体 (仅 Claude 和部分 Gemini)
@@ -248,15 +322,13 @@ async def list_models(request: Request, user: User = Depends(get_user_from_api_k
                 models.append({"id": f"agy-{base}{suffix}", "object": "model", "owned_by": "google"})
                 models.append({"id": f"{base}{suffix}", "object": "model", "owned_by": "google"})
         
-        # 搜索变体 (仅 Gemini)
-        if base.startswith("gemini"):
-            models.append({"id": f"agy-{base}{search_suffix}", "object": "model", "owned_by": "google"})
-            models.append({"id": f"{base}{search_suffix}", "object": "model", "owned_by": "google"})
+        # 搜索变体已移除 - 反重力API不支持联网搜索
     
     return {"object": "list", "data": models}
 
 
 @router.post("/v1/chat/completions")
+@router.post("/chat/completions")
 async def chat_completions(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -277,6 +349,9 @@ async def chat_completions(
     request_body_str = json.dumps(body, ensure_ascii=False)[:2000] if body else None
     
     model = body.get("model", "gemini-2.5-flash")
+    # 去除 agy- 前缀（用于标识 Antigravity 模型，但 API 不需要它）
+    if model.startswith("agy-"):
+        model = model[4:]  # 去掉 "agy-" 前缀
     messages = body.get("messages", [])
     stream = body.get("stream", False)
     
@@ -295,12 +370,12 @@ async def chat_completions(
             .where(UsageLog.created_at >= one_minute_ago)
         )
         current_rpm = rpm_result.scalar() or 0
-        max_rpm = settings.contributor_rpm if user_has_public else settings.base_rpm
+        max_rpm = settings.antigravity_contributor_rpm if user_has_public else settings.antigravity_base_rpm
         
         if current_rpm >= max_rpm:
             raise HTTPException(
                 status_code=429, 
-                detail=f"速率限制: {max_rpm} 次/分钟"
+                detail=f"Antigravity 速率限制: {max_rpm} 次/分钟。{'上传 Antigravity 凭证可提升至 ' + str(settings.antigravity_contributor_rpm) + ' 次/分钟' if not user_has_public else ''}"
             )
     
     # Antigravity 配额检查
@@ -420,6 +495,7 @@ async def chat_completions(
                 result = await client.chat_completions(
                     model=model,
                     messages=messages,
+                    server_base_url=str(request.base_url).rstrip("/"),
                     **{k: v for k, v in body.items() if k not in ["model", "messages", "stream"]}
                 )
                 
@@ -449,10 +525,34 @@ async def chat_completions(
                 
             except Exception as e:
                 error_str = str(e)
-                await CredentialPool.handle_credential_failure(db, credential.id, error_str)
                 last_error = error_str
                 
-                should_retry = any(code in error_str for code in ["404", "500", "502", "503", "504", "429", "RESOURCE_EXHAUSTED", "NOT_FOUND", "ECONNRESET", "socket hang up", "ConnectionReset", "Connection reset", "ETIMEDOUT", "ECONNREFUSED", "Gateway Timeout", "timeout"])
+                # 检查是否是 Token 过期导致的 401 错误
+                is_auth_error = any(code in error_str for code in ["401", "UNAUTHENTICATED", "invalid_grant", "Token has been expired", "token expired"])
+                
+                if is_auth_error:
+                    # 先尝试刷新当前凭证的 Token
+                    print(f"[Antigravity Proxy] ⚠️ 认证失败，尝试刷新 Token: {credential.email}", flush=True)
+                    new_token = await CredentialPool.refresh_access_token(credential)
+                    
+                    if new_token:
+                        # 刷新成功，更新凭证并重试
+                        from app.services.crypto import encrypt_credential
+                        credential.api_key = encrypt_credential(new_token)
+                        await db.commit()
+                        client = AntigravityClient(new_token, project_id)
+                        print(f"[Antigravity Proxy] ✅ Token 刷新成功，使用相同凭证重试: {credential.email}", flush=True)
+                        continue
+                    else:
+                        # 刷新失败，禁用凭证
+                        print(f"[Antigravity Proxy] ❌ Token 刷新失败，禁用凭证: {credential.email}", flush=True)
+                        await CredentialPool.handle_credential_failure(db, credential.id, error_str)
+                else:
+                    # 非认证错误，照常处理
+                    await CredentialPool.handle_credential_failure(db, credential.id, error_str)
+                
+                # 决定是否切换凭证重试（增加401到重试列表）
+                should_retry = any(code in error_str for code in ["401", "404", "500", "502", "503", "504", "429", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED", "NOT_FOUND", "ECONNRESET", "socket hang up", "ConnectionReset", "Connection reset", "ETIMEDOUT", "ECONNREFUSED", "Gateway Timeout", "timeout"])
                 
                 if should_retry and retry_attempt < max_retries:
                     print(f"[Antigravity Proxy] ⚠️ 请求失败: {error_str}，切换凭证重试 ({retry_attempt + 2}/{max_retries + 1})", flush=True)
@@ -492,8 +592,193 @@ async def chat_completions(
         
         raise HTTPException(status_code=503, detail=f"所有凭证都失败了: {last_error}")
     
-    if not stream:
-        return await handle_non_stream()
+    # 假非流模式：以流式调用 API，发送心跳保持连接，最后返回普通 JSON
+    # 适用于：前端强制非流式（stream=false），但需要防止 Cloudflare 504 超时
+    async def fake_non_stream_generator():
+        nonlocal credential, access_token, project_id, client, tried_credential_ids, last_error
+        
+        heartbeat_interval = 15  # 每15秒发送一次心跳（空格）
+        
+        for retry_attempt in range(max_retries + 1):
+            try:
+                full_content = ""
+                reasoning_content = ""
+                last_heartbeat = time.time()
+                
+                async for chunk in client.chat_completions_stream(
+                    model=model,
+                    messages=messages,
+                    server_base_url=str(request.base_url).rstrip("/"),
+                    **{k: v for k, v in body.items() if k not in ["model", "messages", "stream"]}
+                ):
+                    # 定期发送心跳保持连接
+                    if time.time() - last_heartbeat > heartbeat_interval:
+                        yield " "  # 发送空格作为心跳
+                        last_heartbeat = time.time()
+                    
+                    # 解析流式响应块，提取内容
+                    if chunk.startswith("data: "):
+                        chunk_data = chunk[6:]
+                        if chunk_data.strip() == "[DONE]":
+                            continue
+                        try:
+                            chunk_json = json.loads(chunk_data)
+                            if "choices" in chunk_json and chunk_json["choices"]:
+                                delta = chunk_json["choices"][0].get("delta", {})
+                                if "content" in delta:
+                                    full_content += delta["content"]
+                                if "reasoning_content" in delta:
+                                    reasoning_content += delta["reasoning_content"]
+                        except json.JSONDecodeError:
+                            pass
+                
+                # 收集完成，更新日志
+                latency = (time.time() - start_time) * 1000
+                
+                try:
+                    async with async_session() as bg_db:
+                        log_result = await bg_db.execute(
+                            select(UsageLog).where(UsageLog.id == placeholder_log_id)
+                        )
+                        log = log_result.scalar_one_or_none()
+                        if log:
+                            log.credential_id = credential.id
+                            log.status_code = 200
+                            log.latency_ms = latency
+                            log.credential_email = credential.email
+                            log.retry_count = retry_attempt
+                        
+                        # 更新凭证使用次数
+                        from app.models.user import Credential as CredentialModel
+                        cred_result = await bg_db.execute(
+                            select(CredentialModel).where(CredentialModel.id == credential.id)
+                        )
+                        cred = cred_result.scalar_one_or_none()
+                        if cred:
+                            cred.total_requests = (cred.total_requests or 0) + 1
+                            cred.last_used_at = datetime.utcnow()
+                        
+                        await bg_db.commit()
+                except Exception as log_err:
+                    print(f"[Antigravity Proxy] ⚠️ 假非流日志记录失败: {log_err}", flush=True)
+                
+                await notify_log_update({
+                    "username": user.username,
+                    "model": f"antigravity/{model}",
+                    "status_code": 200,
+                    "latency_ms": round(latency, 0),
+                    "created_at": datetime.utcnow().isoformat()
+                })
+                await notify_stats_update()
+                
+                # 构建并返回 JSON 响应
+                message = {"role": "assistant", "content": full_content}
+                if reasoning_content:
+                    message["reasoning_content"] = reasoning_content
+                
+                result = {
+                    "id": "chatcmpl-antigravity",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": message,
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0
+                    }
+                }
+                yield json.dumps(result)
+                return
+                
+            except Exception as e:
+                error_str = str(e)
+                last_error = error_str
+                
+                # 检查是否是 Token 过期导致的 401 错误
+                is_auth_error = any(code in error_str for code in ["401", "UNAUTHENTICATED", "invalid_grant", "Token has been expired", "token expired"])
+                
+                if is_auth_error:
+                    # 先尝试刷新当前凭证的 Token
+                    print(f"[Antigravity Proxy] ⚠️ 假非流认证失败，尝试刷新 Token: {credential.email}", flush=True)
+                    try:
+                        async with async_session() as bg_db:
+                            # 重新获取凭证
+                            from sqlalchemy import select
+                            from app.models.user import Credential as CredentialModel
+                            result = await bg_db.execute(select(CredentialModel).where(CredentialModel.id == credential.id))
+                            cred_obj = result.scalar_one_or_none()
+                            if cred_obj:
+                                new_token = await CredentialPool.refresh_access_token(cred_obj)
+                                if new_token:
+                                    # 刷新成功，更新凭证并重试
+                                    from app.services.crypto import encrypt_credential
+                                    cred_obj.api_key = encrypt_credential(new_token)
+                                    await bg_db.commit()
+                                    access_token = new_token
+                                    client = AntigravityClient(new_token, project_id)
+                                    print(f"[Antigravity Proxy] ✅ 假非流 Token 刷新成功: {credential.email}", flush=True)
+                                    continue
+                                else:
+                                    # 刷新失败，禁用凭证
+                                    print(f"[Antigravity Proxy] ❌ 假非流 Token 刷新失败: {credential.email}", flush=True)
+                                    await CredentialPool.handle_credential_failure(bg_db, credential.id, error_str)
+                    except Exception as refresh_err:
+                        print(f"[Antigravity Proxy] ⚠️ 假非流 Token 刷新异常: {refresh_err}", flush=True)
+                else:
+                    # 非认证错误，照常处理
+                    try:
+                        async with async_session() as bg_db:
+                            await CredentialPool.handle_credential_failure(bg_db, credential.id, error_str)
+                    except:
+                        pass
+                
+                should_retry = any(code in error_str for code in ["401", "404", "500", "502", "503", "504", "429", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED", "NOT_FOUND"])
+                
+                if should_retry and retry_attempt < max_retries:
+                    print(f"[Antigravity Proxy] ⚠️ 假非流请求失败: {error_str}，切换凭证重试 ({retry_attempt + 2}/{max_retries + 1})", flush=True)
+                    
+                    try:
+                        async with async_session() as bg_db:
+                            new_cred = await CredentialPool.get_available_credential(
+                                bg_db, user_id=user.id, user_has_public_creds=user_has_public,
+                                model=model, exclude_ids=tried_credential_ids,
+                                mode="antigravity"
+                            )
+                            if new_cred:
+                                tried_credential_ids.add(new_cred.id)
+                                new_token, new_project = await CredentialPool.get_access_token_and_project(new_cred, bg_db, mode="antigravity")
+                                if new_token and new_project:
+                                    credential = new_cred
+                                    access_token = new_token
+                                    project_id = new_project
+                                    client = AntigravityClient(access_token, project_id)
+                                    print(f"[Antigravity Proxy] 🔄 切换到凭证: {credential.email}", flush=True)
+                                    continue
+                    except Exception as retry_err:
+                        print(f"[Antigravity Proxy] ⚠️ 获取新凭证失败: {retry_err}", flush=True)
+                
+                # 失败，返回错误 JSON
+                yield json.dumps({"error": f"Antigravity 假非流调用失败: {error_str}"})
+                return
+        
+        yield json.dumps({"error": f"所有凭证都失败了: {last_error}"})
+    
+    # 路由逻辑：
+    # 1. 假非流模式（假非流/前缀 或 stream=false）：使用 StreamingResponse + 心跳，返回 JSON
+    # 2. 普通流式：调用流式 API
+    # 注意：反重力 API 非流式可能超时，所以非流式请求也自动使用假非流模式
+    if use_fake_streaming or not stream:
+        print(f"[Antigravity Proxy] 🔄 使用假非流模式 (use_fake_streaming={use_fake_streaming}, stream={stream})", flush=True)
+        return StreamingResponse(
+            fake_non_stream_generator(),
+            media_type="application/json",
+            headers={"Cache-Control": "no-cache"}
+        )
     
     # 流式处理
     async def save_log_background(log_data: dict):
@@ -567,6 +852,7 @@ async def chat_completions(
                     async for chunk in client.chat_completions_stream(
                         model=model,
                         messages=messages,
+                        server_base_url=str(request.base_url).rstrip("/"),
                         **{k: v for k, v in body.items() if k not in ["model", "messages", "stream"]}
                     ):
                         yield chunk
@@ -586,13 +872,41 @@ async def chat_completions(
                 error_str = str(e)
                 last_error = error_str
                 
-                try:
-                    async with async_session() as stream_db:
-                        await CredentialPool.handle_credential_failure(stream_db, current_cred_id, error_str)
-                except Exception as db_err:
-                    print(f"[Antigravity Proxy] ⚠️ 标记凭证失败时出错: {db_err}", flush=True)
+                # 检查是否是 Token 过期导致的 401 错误
+                is_auth_error = any(code in error_str for code in ["401", "UNAUTHENTICATED", "invalid_grant", "Token has been expired", "token expired"])
                 
-                should_retry = any(code in error_str for code in ["404", "500", "502", "503", "504", "429", "RESOURCE_EXHAUSTED", "NOT_FOUND", "ECONNRESET", "socket hang up", "ConnectionReset", "Connection reset", "ETIMEDOUT", "ECONNREFUSED", "Gateway Timeout", "timeout"])
+                if is_auth_error:
+                    # 先尝试刷新当前凭证的 Token
+                    print(f"[Antigravity Proxy] ⚠️ 流式认证失败，尝试刷新 Token: {current_cred_email}", flush=True)
+                    try:
+                        async with async_session() as stream_db:
+                            from sqlalchemy import select
+                            from app.models.user import Credential as CredentialModel
+                            result = await stream_db.execute(select(CredentialModel).where(CredentialModel.id == current_cred_id))
+                            cred_obj = result.scalar_one_or_none()
+                            if cred_obj:
+                                new_token = await CredentialPool.refresh_access_token(cred_obj)
+                                if new_token:
+                                    from app.services.crypto import encrypt_credential
+                                    cred_obj.api_key = encrypt_credential(new_token)
+                                    await stream_db.commit()
+                                    access_token = new_token
+                                    client = AntigravityClient(new_token, project_id)
+                                    print(f"[Antigravity Proxy] ✅ 流式 Token 刷新成功: {current_cred_email}", flush=True)
+                                    continue
+                                else:
+                                    print(f"[Antigravity Proxy] ❌ 流式 Token 刷新失败: {current_cred_email}", flush=True)
+                                    await CredentialPool.handle_credential_failure(stream_db, current_cred_id, error_str)
+                    except Exception as refresh_err:
+                        print(f"[Antigravity Proxy] ⚠️ 流式 Token 刷新异常: {refresh_err}", flush=True)
+                else:
+                    try:
+                        async with async_session() as stream_db:
+                            await CredentialPool.handle_credential_failure(stream_db, current_cred_id, error_str)
+                    except Exception as db_err:
+                        print(f"[Antigravity Proxy] ⚠️ 标记凭证失败时出错: {db_err}", flush=True)
+                
+                should_retry = any(code in error_str for code in ["401", "404", "500", "502", "503", "504", "429", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED", "NOT_FOUND", "ECONNRESET", "socket hang up", "ConnectionReset", "Connection reset", "ETIMEDOUT", "ECONNREFUSED", "Gateway Timeout", "timeout"])
                 
                 if should_retry and stream_retry < max_retries:
                     print(f"[Antigravity Proxy] ⚠️ 流式请求失败: {error_str}，切换凭证重试 ({stream_retry + 2}/{max_retries + 1})", flush=True)
